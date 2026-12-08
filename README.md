@@ -50,3 +50,13 @@ The Python entry points are in `fea_solver.py`. Run the solver checks with
   components are XX, YY, ZZ, XY, YZ, XZ. Strain uses engineering shear.
   Diagnostic element row numbers are zero-based positions in the imported
   tetrahedron array.
+- Every returned frame includes `governing_checks` for equilibrium,
+  kinematics, compatibility, the constitutive law, and boundary conditions.
+  An invalid frame raises an error naming the failed checks. Equilibrium
+  uses assembled forces from the total stress and includes inertia in
+  dynamic runs. Compatibility compares compliance-derived incremental
+  strain with the symmetric gradient of the shared nodal displacement
+  field. This enforces compatibility in the discrete FE space. The
+  boundary check uses prescribed fixed displacements and weak force balance
+  with the assembled traction loads. The constitutive check uses the
+  isothermal form of Hooke's law from the handout.

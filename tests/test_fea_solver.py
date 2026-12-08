@@ -28,6 +28,7 @@ class TestSolver(unittest.TestCase):
         np.testing.assert_allclose(full.reactions.sum(axis=0), [-3, 0, 0])
         np.testing.assert_allclose(half.displacement, 0.5 * full.displacement)
         self.assertLess(full.free_residual, 1e-12)
+        self.assertTrue(full.governing_checks.passed)
 
     def test_initial_stress_contributes_to_equilibrium(self):
         initial = np.array([[6, 0, 0, 0, 0, 0]])
@@ -43,10 +44,43 @@ class TestSolver(unittest.TestCase):
             np.testing.assert_allclose(frame.displacement, 0)
             np.testing.assert_allclose(frame.stress, initial)
             self.assertLess(frame.free_residual, 1e-12)
+            self.assertTrue(frame.governing_checks.passed)
 
         released = list(solver.dynamic(lambda _: np.zeros(solver.size), 0.1))
         self.assertLess(released[-1].displacement[1, 0], 0)
         self.assertLess(released[-1].free_residual, 1e-12)
+
+    def test_governing_checks_detect_inconsistent_stress_and_kinematics(self):
+        solver = Solver(self.mesh, self.material, [1])
+        zero = np.zeros(solver.size)
+        checks = solver._governing_checks(
+            zero, np.ones((1, 6)), np.ones((1, 6)), zero, zero, zero, zero
+        )
+        self.assertFalse(checks.kinematics)
+        self.assertFalse(checks.compatibility)
+        self.assertFalse(checks.constitutive)
+        self.assertFalse(checks.passed)
+
+    def test_invalid_frames_name_failed_governing_checks(self):
+        solver = Solver(self.mesh, self.material, [1])
+        zero = np.zeros(solver.size)
+        force = solver.face_force(2, [3, 0, 0])
+        with self.assertRaisesRegex(ValueError, "equilibrium"):
+            solver._frame(0, "load_fraction", 1, zero, force, 0)
+        translation = np.tile([0.1, 0, 0], len(self.mesh.points))
+        with self.assertRaisesRegex(ValueError, "boundary_conditions"):
+            solver._frame(0, "load_fraction", 1, translation, zero, 0)
+
+    def test_affine_shear_on_skewed_tetrahedron(self):
+        self.mesh.points[1:] += [[0, 0.2, 0.3], [0.4, 0, 0.1], [0.2, 0.1, 0]]
+        solver = Solver(self.mesh, self.material, [])
+        displacement = np.zeros_like(self.mesh.points)
+        displacement[:, 0] = 0.01 * self.mesh.points[:, 1]
+        u = displacement.ravel()
+        frame = solver._frame(0, "load_fraction", 1, u, solver.stiffness @ u, 0)
+        self.assertTrue(frame.governing_checks.passed)
+        np.testing.assert_allclose(frame.strain, [[0, 0, 0, 0.01, 0, 0]], atol=1e-12)
+        np.testing.assert_allclose(frame.stress, [[0, 0, 0, 0.3, 0, 0]], atol=1e-12)
 
     def test_dynamic_matches_undamped_step_response(self):
         solver = Solver(self.mesh, self.material, [1])
