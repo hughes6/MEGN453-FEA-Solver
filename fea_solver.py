@@ -1,9 +1,10 @@
 """Small-strain, isotropic linear elasticity for four-node tetrahedra."""
 
 from dataclasses import dataclass
+from functools import lru_cache
 
 import numpy as np
-from scipy.sparse import coo_matrix
+from scipy.sparse import coo_matrix, diags
 from scipy.sparse.linalg import factorized
 
 
@@ -31,12 +32,14 @@ class Mesh:
     boundaries: dict[int, np.ndarray]
 
 
-def read_gmsh(path, length_scale=1.0):
-    """Read Gmsh physical tags and convert coordinates to meters."""
+def read_gmsh(path, length_scale=1.0, *, boundary_groups="physical"):
+    """Read physical volume tags and group boundary triangles by the selected tags."""
     import meshio
 
     if not np.isfinite(length_scale) or length_scale <= 0:
         raise ValueError("Length scale must be positive and finite.")
+    if boundary_groups not in ("physical", "geometrical"):
+        raise ValueError("Boundary groups must be 'physical' or 'geometrical'.")
     source = meshio.read(path)
     cells = source.cells_dict
     volumes = [block.type for block in source.cells if block.dim == 3]
@@ -44,7 +47,11 @@ def read_gmsh(path, length_scale=1.0):
         raise ValueError("The mesh must contain only four-node tetrahedral volume elements.")
     tags = source.cell_data_dict.get("gmsh:physical", {})
     triangles = cells.get("triangle", np.empty((0, 3), dtype=int))
-    surface_tags = tags.get("triangle", np.zeros(len(triangles), dtype=int))
+    surface_tags = source.cell_data_dict.get(f"gmsh:{boundary_groups}", {}).get("triangle")
+    if surface_tags is None:
+        if boundary_groups == "geometrical" and len(triangles):
+            raise ValueError("The mesh does not have Gmsh geometrical triangle tags.")
+        surface_tags = np.zeros(len(triangles), dtype=int)
     boundaries = {int(tag): triangles[surface_tags == tag] for tag in np.unique(surface_tags)}
     return Mesh(
         source.points * length_scale,
@@ -73,7 +80,7 @@ class Frame:
 class Solver:
     """Assemble a fixed mesh and solve with homogeneous displacement constraints."""
 
-    def __init__(self, mesh, materials, fixed_regions):
+    def __init__(self, mesh, materials, fixed_regions, *, initial_stress=None):
         self.mesh = mesh
         points = np.asarray(mesh.points, dtype=float)
         cells = np.asarray(mesh.tetrahedra)
@@ -126,6 +133,15 @@ class Solver:
         rows = np.broadcast_to(self.dofs[:, :, None], local.shape)
         cols = np.broadcast_to(self.dofs[:, None, :], local.shape)
         self.size = 3 * len(points)
+        stress_shape = (len(cells), 6)
+        if initial_stress is None:
+            self.initial_stress = np.zeros(stress_shape)
+        else:
+            self.initial_stress = np.array(initial_stress, dtype=float, copy=True)
+            if self.initial_stress.shape != stress_shape or not np.isfinite(self.initial_stress).all():
+                raise ValueError("Initial stress must contain six finite components per tetrahedron.")
+        self.initial_stress.setflags(write=False)
+        self.initial_internal_force = self._internal_force(self.initial_stress)
         self.stiffness = coo_matrix(
             (local.ravel(), (rows.ravel(), cols.ravel())), shape=(self.size, self.size)
         ).tocsr()
@@ -167,39 +183,49 @@ class Solver:
             raise ValueError("Expected one finite force per degree of freedom.")
         return force
 
+    def _internal_force(self, stress):
+        element_force = (self.b.transpose(0, 2, 1) @ stress[..., None])[..., 0]
+        assembled = np.zeros(self.size)
+        np.add.at(assembled, self.dofs.ravel(), (self.volume[:, None] * element_force).ravel())
+        return assembled
+
     def _frame(self, step, axis, value, u, force, inertia, dt=None, kinetic=None):
         strain = (self.b @ u[self.dofs, None])[..., 0]
-        stress = (self.constitutive @ strain[..., None])[..., 0]
+        stress = self.initial_stress + (self.constitutive @ strain[..., None])[..., 0]
         xx, yy, zz, xy, yz, xz = stress.T
         von_mises = np.sqrt(0.5 * ((xx - yy)**2 + (yy - zz)**2 + (zz - xx)**2)
                             + 3 * (xy**2 + yz**2 + xz**2))
-        internal = self.stiffness @ u
+        internal = self._internal_force(stress)
         balance = internal + inertia - force
         reactions = np.zeros(self.size)
         reactions[self.fixed] = balance[self.fixed]
         return Frame(step, axis, value, u.reshape(-1, 3).copy(), strain, stress,
                      von_mises, reactions.reshape(-1, 3),
                      float(np.linalg.norm(balance[self.free])), dt, kinetic,
-                     float(0.5 * u @ internal))
+                     float(0.5 * u @ (self.stiffness @ u)))
 
     def static(self, force, fractions=(1.0,)):
         """Yield equilibrium frames for a proportional load ramp."""
         force = self._force(force)
         u = np.zeros(self.size)
+        offset = np.zeros(self.size)
         if self.free.size:
             stiffness = self.stiffness[self.free][:, self.free].tocsc()
             try:
                 solve = factorized(stiffness)
                 u[self.free] = solve(force[self.free])
+                if np.any(self.initial_internal_force[self.free]):
+                    offset[self.free] = solve(-self.initial_internal_force[self.free])
             except RuntimeError as error:
                 raise ValueError("Singular stiffness matrix. Check supports and connectivity.") from error
         for step, fraction in enumerate(fractions):
             if not np.isfinite(fraction):
                 raise ValueError("Load fractions must be finite.")
-            yield self._frame(step, "load_fraction", fraction, fraction * u, fraction * force, 0)
+            yield self._frame(step, "load_fraction", fraction, offset + fraction * u,
+                              fraction * force, 0)
 
-    def dynamic(self, force_at_time, duration, timestep=None, save_every=1):
-        """Yield explicit central-difference frames from an initially resting mesh."""
+    def dynamic(self, force_at_time, duration, timestep=None, save_every=1, *, rtol=1e-4):
+        """Yield adaptive Newmark frames from rest. A timestep caps the trial size."""
         if not np.isfinite(duration) or duration <= 0:
             raise ValueError("Duration must be positive and finite.")
         if not isinstance(save_every, (int, np.integer)) or save_every < 1:
@@ -208,32 +234,85 @@ class Solver:
             raise ValueError("Dynamics requires positive finite density in every element.")
         mass = np.zeros(self.size)
         np.add.at(mass, self.dofs.ravel(), np.repeat(self.density * self.volume / 4, 12))
-        limit = np.inf
-        if self.free.size:
-            inverse_root = 1 / np.sqrt(mass[self.free])
-            scaled = self.stiffness[self.free][:, self.free].multiply(inverse_root[:, None])
-            scaled = scaled.multiply(inverse_root[None, :])
-            bound = np.asarray(abs(scaled).sum(axis=1)).max()
-            limit = 2 / np.sqrt(bound)
-        if timestep is None:
-            timestep = min(duration, 0.8 * limit)
-        if not np.isfinite(timestep) or not 0 < timestep < limit:
-            raise ValueError(f"Timestep must be positive and below the stability limit {limit:g} s.")
-        steps = int(np.ceil(duration / timestep))
-        dt = duration / steps
-        u = np.zeros(self.size)
-        half_velocity = np.zeros(self.size)
-        acceleration = np.zeros(self.size)
-        for step in range(steps + 1):
-            time = duration if step == steps else step * dt
-            force = self._force(force_at_time(time))
-            net = force - self.stiffness @ u
-            acceleration[self.free] = net[self.free] / mass[self.free]
-            if step == 0:
-                half_velocity = -0.5 * dt * acceleration
-            if step % save_every == 0 or step == steps:
-                velocity = half_velocity + 0.5 * dt * acceleration
-                kinetic = float(0.5 * (mass * velocity) @ velocity)
-                yield self._frame(step, "time", time, u, force, mass * acceleration, dt, kinetic)
-            half_velocity += dt * acceleration
-            u += dt * half_velocity
+        if timestep is not None and (not np.isfinite(timestep) or timestep <= 0):
+            raise ValueError("Timestep must be positive and finite.")
+        if not np.isfinite(rtol) or not 0 < rtol < 1:
+            raise ValueError("Relative time integration tolerance must be between zero and one.")
+        max_step = duration if timestep is None else min(timestep, duration)
+        dt = min(duration / 20, max_step)
+        free = self.free
+        free_mass = mass[free]
+        initial_internal = self.initial_internal_force[free]
+        stiffness = self.stiffness[free][:, free]
+        diagonal_mass = diags(free_mass, format="csc") if free.size else None
+
+        @lru_cache(maxsize=4)
+        def effective_solve(size):
+            return factorized((diagonal_mass + 0.25 * size**2 * stiffness).tocsc())
+
+        def advance(state, size, load):
+            u, velocity, acceleration = state
+            if not free.size:
+                return state
+            displacement_factor = 0.25 * size**2
+            predicted_u = u + size * velocity + displacement_factor * acceleration
+            next_acceleration = effective_solve(size)(load - stiffness @ predicted_u)
+            return (
+                predicted_u + displacement_factor * next_acceleration,
+                velocity + 0.5 * size * (acceleration + next_acceleration),
+                next_acceleration,
+            )
+
+        def balanced(state, load):
+            internal = initial_internal + stiffness @ state[0]
+            inertial = free_mass * state[2]
+            residual = internal + inertial - load
+            scale = max(np.linalg.norm(load), np.linalg.norm(internal), np.linalg.norm(inertial))
+            return np.linalg.norm(residual) <= 1e-12 + 1e-9 * scale
+
+        def error_ratio(old, coarse, fine, atol):
+            scale = atol + rtol * max(np.linalg.norm(old, np.inf), np.linalg.norm(fine, np.inf))
+            return np.linalg.norm(fine - coarse, np.inf) / (3 * scale)
+
+        displacement = np.zeros(self.size)
+        inertia = np.zeros(self.size)
+        force = self._force(force_at_time(0.0))
+        state = (np.zeros(free.size), np.zeros(free.size),
+                 (force[free] - initial_internal) / free_mass)
+        inertia[free] = free_mass * state[2]
+        time = 0.0
+        step = 0
+        yield self._frame(step, "time", time, displacement, force, inertia, kinetic=0.0)
+        while time < duration:
+            remaining = duration - time
+            size = min(dt, remaining)
+            end = duration if size == remaining else time + size
+            midpoint = time + size / 2
+            if not time < midpoint < end:
+                raise RuntimeError(f"Adaptive step fell below time resolution at {time:g} s.")
+            force = self._force(force_at_time(end))
+            mid_load = self._force(force_at_time(midpoint))[free]
+            load = force[free]
+            coarse = advance(state, size, load - initial_internal)
+            middle = advance(state, size / 2, mid_load - initial_internal)
+            fine = advance(middle, size / 2, load - initial_internal)
+            error = 0.0
+            if free.size:
+                error = max(error_ratio(state[0], coarse[0], fine[0], 1e-10),
+                            error_ratio(state[1], coarse[1], fine[1], 1e-9))
+            if not (error <= 1 and balanced(middle, mid_load) and balanced(fine, load)):
+                dt = size / 2
+                continue
+
+            state = fine
+            time = end
+            step += 1
+            dt = min(2 * size, max_step) if error < 0.1 else size
+            if step % save_every == 0 or time == duration:
+                u, velocity, acceleration = state
+                displacement[free] = u
+                inertia[free] = free_mass * acceleration
+                kinetic = float(0.5 * (free_mass * velocity) @ velocity)
+                yield self._frame(
+                    step, "time", time, displacement, force, inertia, size, kinetic
+                )
