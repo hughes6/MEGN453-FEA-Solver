@@ -62,6 +62,20 @@ def read_gmsh(path, length_scale=1.0, *, boundary_groups="physical"):
 
 
 @dataclass(frozen=True)
+class GoverningChecks:
+    equilibrium: bool
+    kinematics: bool
+    compatibility: bool
+    constitutive: bool
+    boundary_conditions: bool
+
+    @property
+    def passed(self):
+        return all((self.equilibrium, self.kinematics, self.compatibility,
+                    self.constitutive, self.boundary_conditions))
+
+
+@dataclass(frozen=True)
 class Frame:
     step: int
     axis: str
@@ -75,6 +89,7 @@ class Frame:
     timestep: float | None = None
     kinetic_energy: float | None = None
     strain_energy: float | None = None
+    governing_checks: GoverningChecks | None = None
 
 
 class Solver:
@@ -118,7 +133,8 @@ class Solver:
         self.volume = np.abs(determinant) / 6
 
         reference = np.array([[-1, -1, -1], [1, 0, 0], [0, 1, 0], [0, 0, 1]])
-        dx, dy, dz = (reference @ np.linalg.inv(jacobian)).transpose(2, 0, 1)
+        self.shape_gradients = reference @ np.linalg.inv(jacobian)
+        dx, dy, dz = self.shape_gradients.transpose(2, 0, 1)
         b = np.zeros((len(cells), 6, 12))
         # Engineering strain order: xx, yy, zz, xy, yz, xz.
         b[:, 0, 0::3], b[:, 1, 1::3], b[:, 2, 2::3] = dx, dy, dz
@@ -141,6 +157,13 @@ class Solver:
             if self.initial_stress.shape != stress_shape or not np.isfinite(self.initial_stress).all():
                 raise ValueError("Initial stress must contain six finite components per tetrahedron.")
         self.initial_stress.setflags(write=False)
+        # Allow for cancellation when recovering a small increment from a large prestress.
+        initial_elastic_strain = np.linalg.solve(
+            self.constitutive, self.initial_stress[..., None]
+        )[..., 0]
+        self._prestress_roundoff = (
+            8 * np.finfo(float).eps * np.linalg.norm(initial_elastic_strain, axis=1)
+        )
         self.initial_internal_force = self._internal_force(self.initial_stress)
         self.stiffness = coo_matrix(
             (local.ravel(), (rows.ravel(), cols.ravel())), shape=(self.size, self.size)
@@ -199,10 +222,43 @@ class Solver:
         balance = internal + inertia - force
         reactions = np.zeros(self.size)
         reactions[self.fixed] = balance[self.fixed]
+        checks = self._governing_checks(u, strain, stress, internal, force, inertia, balance)
+        if not checks.passed:
+            failures = ", ".join(name for name, passed in vars(checks).items() if not passed)
+            raise ValueError(f"Failed governing checks at {axis}={value:g}: {failures}.")
         return Frame(step, axis, value, u.reshape(-1, 3).copy(), strain, stress,
                      von_mises, reactions.reshape(-1, 3),
                      float(np.linalg.norm(balance[self.free])), dt, kinetic,
-                     float(0.5 * u @ (self.stiffness @ u)))
+                     float(0.5 * u @ (self.stiffness @ u)), checks)
+
+    def _governing_checks(self, u, strain, stress, internal, force, inertia, balance):
+        # Independently form the symmetric displacement gradient. Off-diagonal
+        # components use engineering shear to match the stored strain vectors.
+        cell_u = u[self.dofs].reshape(-1, 4, 3)
+        gradient = cell_u.transpose(0, 2, 1) @ self.shape_gradients
+        shear = gradient + gradient.transpose(0, 2, 1)
+        compatible = np.column_stack((np.diagonal(gradient, axis1=1, axis2=2),
+                                      shear[:, 0, 1], shear[:, 1, 2], shear[:, 0, 2]))
+        elastic_strain = np.linalg.solve(
+            self.constitutive, (stress - self.initial_stress)[..., None]
+        )[..., 0]
+        strain_scale = np.max(np.abs(compatible), axis=1)
+        strain_error = np.max(np.abs(elastic_strain - compatible), axis=1)
+        strain_tolerance = 1e-12 + 1e-9 * strain_scale + self._prestress_roundoff
+        reconstructed = (self.constitutive @ strain[..., None])[..., 0] + self.initial_stress
+        free = self.free
+        inertia = np.broadcast_to(inertia, force.shape)
+        scale = max(np.linalg.norm(force[free]), np.linalg.norm(internal[free]),
+                    np.linalg.norm(inertia[free]))
+        weak_balance = bool(np.linalg.norm(balance[free]) <= 1e-12 + 1e-9 * scale)
+        return GoverningChecks(
+            equilibrium=weak_balance,
+            kinematics=bool(np.allclose(strain, compatible, rtol=1e-9, atol=1e-12)),
+            compatibility=bool(np.all(strain_error <= strain_tolerance)),
+            constitutive=bool(np.allclose(stress, reconstructed, rtol=1e-9, atol=1e-9)),
+            # The prescribed traction is represented by its assembled nodal load.
+            boundary_conditions=bool(np.all(u[self.fixed] == 0)) and weak_balance,
+        )
 
     def static(self, force, fractions=(1.0,)):
         """Yield equilibrium frames for a proportional load ramp."""
