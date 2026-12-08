@@ -29,6 +29,25 @@ class TestSolver(unittest.TestCase):
         np.testing.assert_allclose(half.displacement, 0.5 * full.displacement)
         self.assertLess(full.free_residual, 1e-12)
 
+    def test_initial_stress_contributes_to_equilibrium(self):
+        initial = np.array([[6, 0, 0, 0, 0, 0]])
+        solver = Solver(self.mesh, self.material, [1], initial_stress=initial)
+        balancing_load = solver.face_force(2, [3, 0, 0])
+        unloaded, balanced = solver.static(balancing_load, [0, 1])
+        np.testing.assert_allclose(unloaded.displacement[1, 0], -0.1)
+        np.testing.assert_allclose(unloaded.stress, 0, atol=1e-12)
+        np.testing.assert_allclose(balanced.displacement, 0)
+        np.testing.assert_allclose(balanced.stress, initial)
+        frames = list(solver.dynamic(lambda _: balancing_load, 1))
+        for frame in frames:
+            np.testing.assert_allclose(frame.displacement, 0)
+            np.testing.assert_allclose(frame.stress, initial)
+            self.assertLess(frame.free_residual, 1e-12)
+
+        released = list(solver.dynamic(lambda _: np.zeros(solver.size), 0.1))
+        self.assertLess(released[-1].displacement[1, 0], 0)
+        self.assertLess(released[-1].free_residual, 1e-12)
+
     def test_dynamic_matches_undamped_step_response(self):
         solver = Solver(self.mesh, self.material, [1])
         force = solver.face_force(2, [3, 0, 0])
@@ -38,8 +57,28 @@ class TestSolver(unittest.TestCase):
         self.assertEqual(frames[-1].value, duration)
         self.assertAlmostEqual(frames[-1].displacement[1, 0], expected, places=6)
         self.assertEqual(frames[0].kinetic_energy, 0)
-        with self.assertRaisesRegex(ValueError, "stability limit"):
-            list(solver.dynamic(lambda _: force, duration, timestep=1))
+        self.assertLess(frames[-1].free_residual, 1e-12)
+        with self.assertRaisesRegex(ValueError, "positive and finite"):
+            list(solver.dynamic(lambda _: force, duration, timestep=0))
+
+    def test_adaptive_time_steps_balance_and_refine(self):
+        solver = Solver(self.mesh, self.material, [1])
+        force = solver.face_force(2, [3, 0, 0])
+        ordinary = list(solver.dynamic(lambda _: force, 1))
+        tight = list(solver.dynamic(lambda _: force, 1, rtol=1e-6))
+        expected = 0.1 * (1 - np.cos(np.sqrt(10)))
+        self.assertEqual(ordinary[-1].value, 1)
+        self.assertGreater(len({frame.timestep for frame in ordinary[1:]}), 1)
+        self.assertGreater(len(tight), len(ordinary))
+        self.assertLess(abs(tight[-1].displacement[1, 0] - expected),
+                        abs(ordinary[-1].displacement[1, 0] - expected))
+        self.assertLess(max(frame.free_residual for frame in tight), 1e-12)
+
+    def test_quiet_run_grows_past_old_explicit_limit(self):
+        solver = Solver(self.mesh, self.material, [1])
+        frames = list(solver.dynamic(lambda _: np.zeros(solver.size), 10))
+        self.assertGreater(max(frame.timestep for frame in frames[1:]), 2 / np.sqrt(10))
+        self.assertEqual(frames[-1].value, 10)
 
     def test_reversed_tetrahedron_and_degenerate_tetrahedron(self):
         self.mesh.tetrahedra[0, [1, 2]] = [2, 1]
@@ -62,12 +101,15 @@ class TestSolver(unittest.TestCase):
                 meshio.Mesh(
                     self.mesh.points,
                     [("tetra", self.mesh.tetrahedra), ("triangle", self.mesh.boundaries[1])],
-                    cell_data={"gmsh:physical": [[7], [1]], "gmsh:geometrical": [[1], [1]]},
+                    cell_data={"gmsh:physical": [[7], [1]], "gmsh:geometrical": [[1], [9]]},
                 ),
                 file_format="gmsh22",
                 binary=False,
             )
             mesh = read_gmsh(path, length_scale=0.001)
+            by_patch = read_gmsh(path, boundary_groups="geometrical")
         np.testing.assert_allclose(mesh.points, self.mesh.points * 0.001)
         np.testing.assert_array_equal(mesh.volume_tags, [7])
         np.testing.assert_array_equal(mesh.boundaries[1], self.mesh.boundaries[1])
+        np.testing.assert_array_equal(by_patch.boundaries[9], self.mesh.boundaries[1])
+        np.testing.assert_array_equal(by_patch.volume_tags, mesh.volume_tags)
