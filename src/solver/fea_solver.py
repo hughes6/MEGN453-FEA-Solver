@@ -1,4 +1,4 @@
-"""Small-strain, isotropic linear elasticity for four-node tetrahedra."""
+"""Small-strain isotropic elasticity for four-node tetrahedra."""
 
 from dataclasses import dataclass
 from functools import lru_cache
@@ -212,9 +212,13 @@ class Solver:
         np.add.at(assembled, self.dofs.ravel(), (self.volume[:, None] * element_force).ravel())
         return assembled
 
-    def _frame(self, step, axis, value, u, force, inertia, dt=None, kinetic=None):
+    def _element_fields(self, u):
         strain = (self.b @ u[self.dofs, None])[..., 0]
         stress = self.initial_stress + (self.constitutive @ strain[..., None])[..., 0]
+        return strain, stress
+
+    def _frame(self, step, axis, value, u, force, inertia, dt=None, kinetic=None):
+        strain, stress = self._element_fields(u)
         xx, yy, zz, xy, yz, xz = stress.T
         von_mises = np.sqrt(0.5 * ((xx - yy)**2 + (yy - zz)**2 + (zz - xx)**2)
                             + 3 * (xy**2 + yz**2 + xz**2))
@@ -277,8 +281,21 @@ class Solver:
         for step, fraction in enumerate(fractions):
             if not np.isfinite(fraction):
                 raise ValueError("Load fractions must be finite.")
-            yield self._frame(step, "load_fraction", fraction, offset + fraction * u,
-                              fraction * force, 0)
+            displacement = offset + fraction * u
+            load = fraction * force
+            if self.free.size:
+                # Refine the linear solve against the same stress forces checked
+                # in the result frame, without relaxing equilibrium tolerances.
+                for _ in range(3):
+                    _, stress = self._element_fields(displacement)
+                    internal = self._internal_force(stress)[self.free]
+                    applied = load[self.free]
+                    residual = applied - internal
+                    scale = max(np.linalg.norm(applied), np.linalg.norm(internal))
+                    if np.linalg.norm(residual) <= 1e-12 + 1e-9 * scale:
+                        break
+                    displacement[self.free] += solve(residual)
+            yield self._frame(step, "load_fraction", fraction, displacement, load, 0)
 
     def dynamic(self, force_at_time, duration, timestep=None, save_every=1, *, rtol=1e-4):
         """Yield adaptive Newmark frames from rest. A timestep caps the trial size."""

@@ -1,4 +1,4 @@
-"""3D differential equilibrium verification matching Solver and Frame."""
+"""Differential equilibrium verification for the 3D solver."""
 
 from dataclasses import dataclass
 import numpy as np
