@@ -4,7 +4,7 @@ from tempfile import TemporaryDirectory
 
 import numpy as np
 
-from fea_solver import Material, Mesh, Solver, read_gmsh
+from src.solver.fea_solver import Material, Mesh, Solver, read_gmsh
 
 
 class TestSolver(unittest.TestCase):

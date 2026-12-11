@@ -7,19 +7,19 @@ Install:
 
 Usage examples:
     # Volume (tetrahedral) mesh from a closed STL, auto size
-    python stl_to_gmsh.py part.stl
+    python -m src.mesh.stl_to_gmsh part.stl
 
     # Several files, custom element sizes, output folder
-    python stl_to_gmsh.py a.stl b.stl --min-size 0.5 --max-size 2.0 -o meshes/
+    python -m src.mesh.stl_to_gmsh a.stl b.stl --min-size 0.5 --max-size 2.0 -o meshes/
 
     # Surface-only (triangle) remesh, no volume
-    python stl_to_gmsh.py part.stl --surface-only
+    python -m src.mesh.stl_to_gmsh part.stl --surface-only
 
     # Other output formats (extension decides): .msh, .vtk, .unv, .inp, .med ...
-    python stl_to_gmsh.py part.stl --format vtk
+    python -m src.mesh.stl_to_gmsh part.stl --format vtk
 
     # Open the Gmsh GUI afterwards to inspect
-    python stl_to_gmsh.py part.stl --gui
+    python -m src.mesh.stl_to_gmsh part.stl --gui
 
 Each input STL produces its own mesh file.
 """
@@ -46,7 +46,7 @@ def stl_to_mesh(
     verbose: bool = False,
 ) -> dict:
     """Mesh a single STL file and write it to out_path. Returns mesh stats."""
-    gmsh.initialize()
+    gmsh.initialize(interruptible=False)
     try:
         gmsh.option.setNumber("General.Terminal", 1 if verbose else 0)
         gmsh.model.add(stl_path.stem)
