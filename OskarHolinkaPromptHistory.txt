@@ -1,0 +1,91 @@
+OSKAR: Can you create a gmesh model that takes STL files and spits out gmesh in python
+
+I wrote stl_to_gmsh.py, a command-line script that turns STL files into Gmsh meshes. I'm assuming "gmesh" means Gmsh. I haven't run it, so test it on one of your STLs first.
+
+Setup
+
+pip install gmsh
+python stl_to_gmsh.py part.stl
+
+How it works
+
+It loads the STL as a discrete triangle mesh.
+It splits the mesh into surface patches wherever the angle between faces exceeds a threshold (default 40°). This also creates a geometry Gmsh can remesh.
+It builds a volume from the closed shell, sets the element size limits, and generates a tetrahedral mesh.
+It optimizes the mesh and writes it out, with surface and volume physical groups so solvers can pick out the boundary and the interior.
+
+Useful options
+
+--min-size and --max-size set the element size. If you leave them out, the maximum is about 1/20 of the bounding-box diagonal.
+--surface-only skips the volume and gives a 2D triangle remesh.
+--format vtk (or unv, inp, med, ...) changes the output type.
+--angle sets the sharp-edge threshold for splitting surfaces.
+--curvature 12 refines the mesh on curved areas.
+--algo3d 10 uses the faster HXT algorithm for large models.
+--msh-version 2.2 writes the older MSH format some solvers expect.
+-o meshes/ sets an output folder, --gui opens the result in Gmsh, and -v shows Gmsh's log.
+
+You can also import it and call stl_to_mesh(Path("in.stl"), Path("out.msh"), max_size=1.0) from your own code.
+
+Limitations
+
+The STL must be watertight (a closed surface) for the volume mesh. If it isn't, use --surface-only or repair the STL first, for example with MeshLab or trimesh.
+Each input STL gets its own mesh file. If you want several STLs combined into one assembly with separate volumes, I can add that.
+Stl to gmsh
+Code
+·PY
+
+OSKAR: I will copy/paste the FEA solver files that we have so far. Please create a new file for a branch that conducts a mesh convergence study, that is compatible with the rest of the program.
+
+Go ahead and paste the files. I'll wait for them before writing anything, so the convergence study matches your existing code instead of my guesses at its structure.
+
+These details will help most, so include them if they're not obvious from the code:
+
+How the solver is called. The entry point and what it takes as input (a mesh file, a mesh object, a config or dict).
+What it returns. The result format, such as displacements, stresses, or reactions, and whether it's numpy arrays, a results object, or files on disk.
+Which quantity you want to converge on. For example max von Mises stress, max displacement, or strain energy. If you're unsure, I can suggest one that suits your problem.
+Element types and mesh format. Whether the solver reads Gmsh .msh files directly, and whether it uses tets, hexes, or something else.
+How loads and boundary conditions are applied. If they're tied to node IDs or physical groups, the study has to keep them consistent as the mesh is refined.
+
+The branch will probably tie into stl_to_gmsh.py as well. It can call stl_to_mesh() with a sequence of decreasing max_size values, run your solver on each mesh, and report convergence with Richardson extrapolation and a GCI estimate.
+
+fea_solver.py
+stl_to_gmsh.py
+
+OSKAR: Please consider the mesh converged when subsequent steps change by less than 10%, using a half stepping method.
+
+Only stl_to_gmsh.py came through in the pasted text, so I'll read fea_solver.py from disk.
+
+I wrote mesh_convergence.py. It drops in next to fea_solver.py and stl_to_gmsh.py and imports both unchanged. I couldn't run the real Gmsh meshing in my sandbox (no gmsh or meshio, no network). I tested everything else against your real fea_solver.py, using synthetic tetrahedral cantilever beams in place of the mesher. The extrapolated tip deflection came out within about 5% of the beam-theory value.
+
+How it works
+
+Half-stepping: the target element size starts at h0 (default: STL bounding-box diagonal / 5) and halves each level to h0/2, h0/4, and so on.
+Per level: it calls stl_to_mesh(), reads the result with read_gmsh(), applies the same load case, and solves with Solver.static().
+Quantities recorded: max displacement, strain energy, max von Mises, and volume-averaged von Mises.
+Convergence test: the study is converged when the change from the previous level is under 10% for every quantity in the gate. I measure that change relative to the coarser result: |Q_k − Q_(k−1)| / |Q_(k−1)|.
+Outputs: it writes the meshes for each level, a CSV, a JSON summary with the path to the converged mesh, and an optional --plot. It also reports observed order, Richardson extrapolation and a GCI estimate once there are three levels. The exit code is 0 if converged, 2 if not, and 1 on error.
+
+Using it
+
+python mesh_convergence.py beam.stl --list-surfaces
+python mesh_convergence.py beam.stl --young 210e9 --poisson 0.3 --length-scale 1e-3 \
+    --fixed 3 --load 5 0 0 -1000
+
+Your stl_to_gmsh.py puts all surfaces in one physical group, so faces are selected by geometrical tags. These come from the STL's angle-based split and are the same at every mesh size. Run --list-surfaces first to see each tag's area, centroid and bounding box.
+
+Choices to check
+
+Gate: by default, max displacement, strain energy and max von Mises must all pass. Peak stress often never converges at fixed faces or sharp corners, because of stress singularities. My test hit this: displacement converged at 5% while peak stress was still changing by 25%. If that happens, the output says so and suggests --converge-on max_displacement strain_energy avg_von_mises.
+"Subsequent steps": I took this to mean a single step under 10%. --consecutive 2 requires two in a row.
+Mesh growth: each halving gives about 8× the elements, so a 5-level study can reach very large meshes. --max-tets (default 500,000) stops the study before it solves anything larger.
+Element size: Gmsh may not hit the requested size exactly, so the study measures the actual size as (V/N)^(1/3) and uses that for the extrapolation.
+Unused nodes: the solver rejects them, so the study removes any before solving.
+
+Before first real use
+
+Run --list-surfaces on your STL to confirm the faces split the way you expect.
+Check that the level-0 mesh isn't too coarse for thin features. Use --initial-size if it is.
+Mesh convergence
+Code
+·PY
