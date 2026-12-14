@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 from pathlib import Path
+import sys
 from tempfile import TemporaryDirectory
 
 import numpy as np
@@ -82,7 +83,17 @@ def converge_static(make_mesh, setup, initial_size, *, tolerance_percent=DEFAULT
 
 def converge_stl(path, setup, initial_size, *, length_scale=1.0, **options):
     """Run a study using Gmsh. Mesh sizes are in the STL's coordinate units."""
-    from .stl_to_gmsh import stl_to_mesh
+    try:
+        from .stl_to_gmsh import stl_to_mesh
+    except ModuleNotFoundError as error:
+        if error.name != "gmsh":
+            raise
+        launch = "& " if sys.platform == "win32" else ""
+        raise RuntimeError(
+            f'Gmsh is missing from the Python that launched this app: {sys.executable}. '
+            f'Install from the project folder with {launch}"{sys.executable}" '
+            "-m pip install -r requirements.txt, or relaunch using the project virtual environment."
+        ) from error
 
     with TemporaryDirectory() as directory:
         output = Path(directory) / "refinement.msh"

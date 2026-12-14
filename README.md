@@ -19,16 +19,25 @@ python -m venv .venv
 On macOS or Linux, use `python3 -m venv .venv` and replace
 `.\.venv\Scripts\python.exe` in the other commands with `.venv/bin/python`.
 If the Tk check fails, install Python with Tk support before launching.
+If a study reports that Gmsh is missing, install the dependencies and launch
+the app with the same Python executable, as shown above. Use the module
+command `python -m src.gui` when the project's virtual environment is active.
 
 ## Set up an STL study
 
+The app opens with the bundled **Cantilever beam study** selected when the
+example STL is available. Browse to another file to run a different study.
+
 1. Browse to a watertight STL of a solid, using any file location, and select
    its coordinate units. STL files do not carry units the app can use.
-2. Enter a starting tetrahedral mesh size in those units. Select a fixed
-   face and loaded face using the geometry's axis-aligned extrema.
+2. Enter a starting tetrahedral mesh size in those units. Select a planar
+   fixed face at an axis-aligned extremum. For the loaded face, select an
+   extremum or a directional side such as **+Y-facing side**. A directional
+   side uses the largest edge-connected surface facing that direction and
+   can follow a slope or curve. Use the preview to confirm the selected area.
 3. Enter the material and either a total force in newtons or a uniform
    traction in MPa. Select the global load direction separately.
-   Use **Preview supports and load** after changing the setup. Cyan marks
+   The boundary preview updates when you change the setup. Cyan marks
    the face fixed in all three directions. Orange marks the loaded face
    and the arrow gives the force direction.
 4. Click **Run study**. The app checks equilibrium, compatibility, and the
@@ -43,12 +52,15 @@ If the Tk check fails, install Python with Tk support before launching.
    **Displacement**, click **Play** or drag the slider to inspect the
    static shape from zero to full load. The display scale defaults to 1×
    and can be changed without changing the solve or color values.
+   The convergence plot shows maximum displacement in mm versus `1/h`,
+   where `h` is the target element size in the selected STL units.
 
 For the simple beam's side-loaded case, use millimeters, **X min** as the
 fixed face, **Y max** as the loaded face, and **−Y** as the load direction.
-The desktop app currently runs static studies on STL parts with planar,
-axis-aligned support and load faces. If a face cannot be selected, align the
-part with the STL axes before export or choose a different supported face.
+For `stl/Modified_Beam.STL`, use **X min** as the fixed face and
+**+Y-facing side** as the loaded face. The app suggests this loaded side
+when switching from the simple beam's default `Y max`.
+The fixed face still needs to be planar and axis-aligned.
 If Gmsh fails to generate a volume, check that the STL has a closed shell.
 
 For a quick test, select `stl/Simple_Beam.STL`, keep the default 150 mm mesh
